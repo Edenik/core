@@ -15,6 +15,11 @@ from tuya_device_handlers.helpers.homeassistant import (
 from tuya_sharing import CustomerDevice, Manager
 
 from homeassistant.components.climate import (
+    ATTR_HVAC_MODE,
+    FAN_AUTO,
+    FAN_HIGH,
+    FAN_LOW,
+    FAN_MEDIUM,
     SWING_BOTH,
     SWING_HORIZONTAL,
     SWING_OFF,
@@ -29,6 +34,7 @@ from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util.json import json_loads_object
 from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import TUYA_DISCOVERY_NEW, DeviceCategory
@@ -59,6 +65,35 @@ _HA_TO_TUYA_SWING_MAPPINGS = {v: k for k, v in _TUYA_TO_HA_SWING_MAPPINGS.items(
 _HA_TO_TUYA_TEMPERATURE = {
     UnitOfTemperature.CELSIUS: TuyaUnitOfTemperature.CELSIUS,
     UnitOfTemperature.FAHRENHEIT: TuyaUnitOfTemperature.FAHRENHEIT,
+}
+
+# Each command of an infrared air conditioner (virtual remote of an IR hub)
+# sends the full state of the remote and powers the unit on.
+_IR_AC_POWER_ON = "PowerOn"
+_IR_AC_POWER_OFF = "PowerOff"
+_IR_AC_MODE = "M"
+_IR_AC_TEMPERATURE = "T"
+_IR_AC_FAN = "F"
+_IR_AC_TUYA_TO_HA_HVACMODE = {
+    0: HVACMode.COOL,
+    1: HVACMode.HEAT,
+    2: HVACMode.AUTO,
+    3: HVACMode.FAN_ONLY,
+    4: HVACMode.DRY,
+}
+_IR_AC_HA_TO_TUYA_HVACMODE = {v: k for k, v in _IR_AC_TUYA_TO_HA_HVACMODE.items()}
+_IR_AC_TUYA_TO_HA_FAN = {0: FAN_AUTO, 1: FAN_LOW, 2: FAN_MEDIUM, 3: FAN_HIGH}
+_IR_AC_HA_TO_TUYA_FAN = {v: k for k, v in _IR_AC_TUYA_TO_HA_FAN.items()}
+_IR_AC_DEFAULT_TEMPERATURE = 24.0
+_IR_AC_STATUS_POWER = "power"
+_IR_AC_STATUS_MODE = "mode"
+_IR_AC_STATUS_TEMPERATURE = "temp"
+_IR_AC_STATUS_FAN = "wind"
+_IR_AC_STATUS_CODES = {
+    _IR_AC_STATUS_POWER,
+    _IR_AC_STATUS_MODE,
+    _IR_AC_STATUS_TEMPERATURE,
+    _IR_AC_STATUS_FAN,
 }
 
 
@@ -112,9 +147,13 @@ async def async_setup_entry(
     @callback
     def async_discover_device(device_ids: list[str]) -> None:
         """Discover and add a discovered Tuya climate."""
-        entities: list[TuyaClimateEntity] = []
+        entities: list[ClimateEntity] = []
         for device_id in device_ids:
             device = manager.device_map[device_id]
+            if device.category == DeviceCategory.INFRARED_AC:
+                if TuyaInfraredClimateEntity.is_supported(device):
+                    entities.append(TuyaInfraredClimateEntity(device, manager))
+                continue
             if (description := CLIMATE_DESCRIPTIONS.get(device.category)) and (
                 definition := get_default_definition(
                     device,
@@ -399,3 +438,197 @@ class TuyaClimateEntity(TuyaEntity, ClimateEntity):
     async def async_turn_off(self) -> None:
         """Turn the device on, retaining current HVAC (if supported)."""
         await self._async_send_wrapper_updates(self._switch_wrapper, False)
+
+
+def _ir_ac_range(device: CustomerDevice, code: str) -> tuple[int, int, int] | None:
+    """Return (min, max, step) of an integer IR AC function, or None."""
+    if (function := device.function.get(code)) is None:
+        return None
+    try:
+        values: dict[str, Any] = json_loads_object(function.values)
+        return int(values["min"]), int(values["max"]), int(values.get("step", 1))
+    except ValueError, KeyError, TypeError:
+        return None
+
+
+def _ir_ac_int(value: Any) -> int | None:
+    """Return a status value of an IR AC as an int, or None."""
+    try:
+        return int(value)
+    except TypeError, ValueError:
+        return None
+
+
+class TuyaInfraredClimateEntity(TuyaEntity, ClimateEntity):
+    """Air conditioner behind a Tuya infrared hub.
+
+    The Tuya cloud exposes these virtual remotes as devices of category
+    ``infrared_ac`` with the commands PowerOn, PowerOff, M (mode),
+    T (temperature) and F (fan speed). The hub remembers the state of the
+    virtual remote, and every command makes it transmit one infrared frame
+    holding the whole state and powers the unit on. The cloud accepts a
+    single command per request.
+
+    The remote's state is not always reported, so the entity assumes the
+    state of the commands it sent, and follows the ``power``, ``mode``,
+    ``temp`` and ``wind`` status when the cloud reports it. The code library
+    behind the remote may not have a code for a combination of settings; the
+    cloud then rejects the command and the error is raised.
+    """
+
+    _attr_assumed_state = True
+    _attr_name = None
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+
+    def __init__(self, device: CustomerDevice, device_manager: Manager) -> None:
+        """Initialize the infrared air conditioner."""
+        super().__init__(device, device_manager, TuyaEntityDescription(key=""))
+        min_temp, max_temp, step = _ir_ac_range(device, _IR_AC_TEMPERATURE) or (
+            16,
+            30,
+            1,
+        )
+        self._attr_min_temp = min_temp
+        self._attr_max_temp = max_temp
+        self._attr_target_temperature_step = step
+        self._attr_native_target_temperature = min(
+            max(_IR_AC_DEFAULT_TEMPERATURE, min_temp), max_temp
+        )
+
+        mode_min, mode_max, _ = _ir_ac_range(device, _IR_AC_MODE) or (0, -1, 1)
+        on_modes = [
+            _IR_AC_TUYA_TO_HA_HVACMODE[value]
+            for value in range(mode_min, mode_max + 1)
+            if value in _IR_AC_TUYA_TO_HA_HVACMODE
+        ]
+        self._attr_hvac_modes = [HVACMode.OFF, *on_modes]
+        self._attr_hvac_mode = HVACMode.OFF
+        # Mode the unit is turned on in.
+        self._last_on_mode = HVACMode.COOL if HVACMode.COOL in on_modes else on_modes[0]
+
+        self._attr_supported_features = (
+            ClimateEntityFeature.TARGET_TEMPERATURE
+            | ClimateEntityFeature.TURN_ON
+            | ClimateEntityFeature.TURN_OFF
+        )
+        self._attr_fan_modes: list[str] | None = None
+        self._attr_fan_mode = None
+        if fan_range := _ir_ac_range(device, _IR_AC_FAN):
+            fan_modes = [
+                _IR_AC_TUYA_TO_HA_FAN[value]
+                for value in range(fan_range[0], fan_range[1] + 1)
+                if value in _IR_AC_TUYA_TO_HA_FAN
+            ]
+            if fan_modes:
+                self._attr_fan_modes = fan_modes
+                self._attr_fan_mode = (
+                    FAN_AUTO if FAN_AUTO in fan_modes else fan_modes[0]
+                )
+                self._attr_supported_features |= ClimateEntityFeature.FAN_MODE
+
+    @staticmethod
+    def is_supported(device: CustomerDevice) -> bool:
+        """Return if the device has the commands this entity needs."""
+        mode_range = _ir_ac_range(device, _IR_AC_MODE)
+        return (
+            _IR_AC_POWER_ON in device.function
+            and _IR_AC_POWER_OFF in device.function
+            and mode_range is not None
+            and any(
+                value in _IR_AC_TUYA_TO_HA_HVACMODE
+                for value in range(mode_range[0], mode_range[1] + 1)
+            )
+        )
+
+    @override
+    async def _process_device_update(
+        self,
+        updated_status_properties: list[str],
+        dp_timestamps: dict[str, int] | None,
+    ) -> bool:
+        """Follow the remote state reported by the cloud."""
+        reported = set(updated_status_properties) & _IR_AC_STATUS_CODES
+        if not reported:
+            return False
+        status = self.device.status
+        if _IR_AC_STATUS_MODE in reported:
+            mode = _ir_ac_int(status.get(_IR_AC_STATUS_MODE))
+            hvac_mode = (
+                _IR_AC_TUYA_TO_HA_HVACMODE.get(mode) if mode is not None else None
+            )
+            if hvac_mode in self._attr_hvac_modes:
+                self._last_on_mode = hvac_mode
+                if self._attr_hvac_mode != HVACMode.OFF:
+                    self._attr_hvac_mode = hvac_mode
+        if _IR_AC_STATUS_POWER in reported:
+            self._attr_hvac_mode = (
+                self._last_on_mode if status.get(_IR_AC_STATUS_POWER) else HVACMode.OFF
+            )
+        if (
+            _IR_AC_STATUS_TEMPERATURE in reported
+            and (temperature := _ir_ac_int(status.get(_IR_AC_STATUS_TEMPERATURE)))
+            is not None
+        ):
+            self._attr_native_target_temperature = float(temperature)
+        if _IR_AC_STATUS_FAN in reported:
+            fan = _ir_ac_int(status.get(_IR_AC_STATUS_FAN))
+            if (
+                fan_mode := _IR_AC_TUYA_TO_HA_FAN.get(fan) if fan is not None else None
+            ) in (self._attr_fan_modes or ()):
+                self._attr_fan_mode = fan_mode
+        return True
+
+    async def _async_send_ir_command(self, code: str, value: Any) -> None:
+        """Send one command (the cloud rejects several IR commands at once)."""
+        await self._async_send_commands([{"code": code, "value": value}])
+
+    @override
+    async def async_turn_on(self) -> None:
+        """Turn on in the last used mode."""
+        await self._async_send_ir_command(_IR_AC_POWER_ON, _IR_AC_POWER_ON)
+        self._attr_hvac_mode = self._last_on_mode
+        self.async_write_ha_state()
+
+    @override
+    async def async_turn_off(self) -> None:
+        """Turn off."""
+        await self._async_send_ir_command(_IR_AC_POWER_OFF, _IR_AC_POWER_OFF)
+        self._attr_hvac_mode = HVACMode.OFF
+        self.async_write_ha_state()
+
+    @override
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        """Set new HVAC mode, powering the unit on or off as needed."""
+        if hvac_mode == HVACMode.OFF:
+            await self.async_turn_off()
+            return
+        await self._async_send_ir_command(
+            _IR_AC_MODE, _IR_AC_HA_TO_TUYA_HVACMODE[hvac_mode]
+        )
+        self._attr_hvac_mode = self._last_on_mode = hvac_mode
+        self.async_write_ha_state()
+
+    @override
+    async def async_set_temperature(self, **kwargs: Any) -> None:
+        """Set new target temperature (sent only while the unit is on).
+
+        Every command powers the unit on, so while it is off the setting is
+        only kept for the next time it is turned on.
+        """
+        if (hvac_mode := kwargs.get(ATTR_HVAC_MODE)) is not None:
+            await self.async_set_hvac_mode(HVACMode(hvac_mode))
+        temperature = round(kwargs[ATTR_TEMPERATURE])
+        if self._attr_hvac_mode != HVACMode.OFF:
+            await self._async_send_ir_command(_IR_AC_TEMPERATURE, temperature)
+        self._attr_native_target_temperature = float(temperature)
+        self.async_write_ha_state()
+
+    @override
+    async def async_set_fan_mode(self, fan_mode: str) -> None:
+        """Set new fan mode (sent only while the unit is on)."""
+        if self._attr_hvac_mode != HVACMode.OFF:
+            await self._async_send_ir_command(
+                _IR_AC_FAN, _IR_AC_HA_TO_TUYA_FAN[fan_mode]
+            )
+        self._attr_fan_mode = fan_mode
+        self.async_write_ha_state()

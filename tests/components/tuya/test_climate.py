@@ -2,13 +2,14 @@
 
 import json
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 from pytest_homeassistant.common import MockConfigEntry, snapshot_platform
 from syrupy.assertion import SnapshotAssertion
 from syrupy.filters import props
 from tuya_sharing import CustomerDevice, Manager
+from tuya_sharing.exceptions import ApiRequestException
 
 from homeassistant.components.climate import (
     ATTR_CURRENT_TEMPERATURE,
@@ -34,7 +35,7 @@ from homeassistant.components.climate import (
 )
 from homeassistant.const import ATTR_ENTITY_ID, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceNotSupported
+from homeassistant.exceptions import HomeAssistantError, ServiceNotSupported
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util.unit_system import (
     METRIC_SYSTEM,
@@ -42,7 +43,7 @@ from homeassistant.util.unit_system import (
     UnitSystem,
 )
 
-from . import initialize_entry
+from . import TuyaNotificationHelper, initialize_entry
 
 
 @pytest.fixture(autouse=True)
@@ -446,3 +447,254 @@ async def test_temperature_unit_conversion(
     mock_manager.send_commands.assert_called_once_with(
         mock_device.id, [{"code": "temp_set", "value": expected_set_value}]
     )
+
+
+IR_AC_ENTITY_ID = "climate.ar"
+
+
+def _ir_commands(device_id: str, *commands: tuple[str, Any]) -> list[Any]:
+    """Return the expected calls: one command per request."""
+    return [
+        call(device_id, [{"code": code, "value": value}]) for code, value in commands
+    ]
+
+
+@pytest.mark.parametrize("mock_device_code", ["infrared_ac_47peys"])
+async def test_infrared_ac_initial_state(
+    hass: HomeAssistant,
+    mock_manager: Manager,
+    mock_config_entry: MockConfigEntry,
+    mock_device: CustomerDevice,
+) -> None:
+    """Test the assumed state of an infrared air conditioner after setup."""
+    await initialize_entry(hass, mock_manager, mock_config_entry, mock_device)
+
+    state = hass.states.get(IR_AC_ENTITY_ID)
+    assert state is not None
+    assert state.state == HVACMode.OFF
+    assert state.attributes["assumed_state"] is True
+    assert state.attributes["hvac_modes"] == [
+        HVACMode.OFF,
+        HVACMode.COOL,
+        HVACMode.HEAT,
+        HVACMode.AUTO,
+        HVACMode.FAN_ONLY,
+        HVACMode.DRY,
+    ]
+    assert state.attributes["fan_modes"] == ["auto", "low", "medium", "high"]
+    assert state.attributes[ATTR_MIN_TEMP] == 16
+    assert state.attributes[ATTR_MAX_TEMP] == 30
+    assert state.attributes[ATTR_TARGET_TEMP_STEP] == 1
+
+
+@pytest.mark.parametrize("mock_device_code", ["infrared_ac_47peys"])
+async def test_infrared_ac_hvac_mode_and_power(
+    hass: HomeAssistant,
+    mock_manager: Manager,
+    mock_config_entry: MockConfigEntry,
+    mock_device: CustomerDevice,
+) -> None:
+    """Test every service sends exactly one command."""
+    await initialize_entry(hass, mock_manager, mock_config_entry, mock_device)
+
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_SET_HVAC_MODE,
+        {ATTR_ENTITY_ID: IR_AC_ENTITY_ID, ATTR_HVAC_MODE: HVACMode.HEAT},
+        blocking=True,
+    )
+    assert mock_manager.send_commands.call_args_list == _ir_commands(
+        mock_device.id, ("M", 1)
+    )
+    assert hass.states.get(IR_AC_ENTITY_ID).state == HVACMode.HEAT
+
+    mock_manager.send_commands.reset_mock()
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_SET_HVAC_MODE,
+        {ATTR_ENTITY_ID: IR_AC_ENTITY_ID, ATTR_HVAC_MODE: HVACMode.OFF},
+        blocking=True,
+    )
+    assert mock_manager.send_commands.call_args_list == _ir_commands(
+        mock_device.id, ("PowerOff", "PowerOff")
+    )
+    assert hass.states.get(IR_AC_ENTITY_ID).state == HVACMode.OFF
+
+    # Turning on resumes the last mode with a single command.
+    mock_manager.send_commands.reset_mock()
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_TURN_ON,
+        {ATTR_ENTITY_ID: IR_AC_ENTITY_ID},
+        blocking=True,
+    )
+    assert mock_manager.send_commands.call_args_list == _ir_commands(
+        mock_device.id, ("PowerOn", "PowerOn")
+    )
+    assert hass.states.get(IR_AC_ENTITY_ID).state == HVACMode.HEAT
+
+    mock_manager.send_commands.reset_mock()
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_TURN_OFF,
+        {ATTR_ENTITY_ID: IR_AC_ENTITY_ID},
+        blocking=True,
+    )
+    assert mock_manager.send_commands.call_args_list == _ir_commands(
+        mock_device.id, ("PowerOff", "PowerOff")
+    )
+    assert hass.states.get(IR_AC_ENTITY_ID).state == HVACMode.OFF
+
+
+@pytest.mark.parametrize("mock_device_code", ["infrared_ac_47peys"])
+async def test_infrared_ac_temperature_and_fan(
+    hass: HomeAssistant,
+    mock_manager: Manager,
+    mock_config_entry: MockConfigEntry,
+    mock_device: CustomerDevice,
+) -> None:
+    """Test temperature and fan are sent while on and only stored while off."""
+    await initialize_entry(hass, mock_manager, mock_config_entry, mock_device)
+
+    # While off nothing is sent, as any command would power the unit on.
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_SET_TEMPERATURE,
+        {ATTR_ENTITY_ID: IR_AC_ENTITY_ID, ATTR_TEMPERATURE: 21},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_SET_FAN_MODE,
+        {ATTR_ENTITY_ID: IR_AC_ENTITY_ID, ATTR_FAN_MODE: "high"},
+        blocking=True,
+    )
+    mock_manager.send_commands.assert_not_called()
+    state = hass.states.get(IR_AC_ENTITY_ID)
+    assert state.attributes[ATTR_TEMPERATURE] == 21
+    assert state.attributes[ATTR_FAN_MODE] == "high"
+
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_SET_HVAC_MODE,
+        {ATTR_ENTITY_ID: IR_AC_ENTITY_ID, ATTR_HVAC_MODE: HVACMode.COOL},
+        blocking=True,
+    )
+    mock_manager.send_commands.reset_mock()
+
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_SET_TEMPERATURE,
+        {ATTR_ENTITY_ID: IR_AC_ENTITY_ID, ATTR_TEMPERATURE: 25},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_SET_FAN_MODE,
+        {ATTR_ENTITY_ID: IR_AC_ENTITY_ID, ATTR_FAN_MODE: "low"},
+        blocking=True,
+    )
+    assert mock_manager.send_commands.call_args_list == _ir_commands(
+        mock_device.id, ("T", 25), ("F", 1)
+    )
+    state = hass.states.get(IR_AC_ENTITY_ID)
+    assert state.attributes[ATTR_TEMPERATURE] == 25
+    assert state.attributes[ATTR_FAN_MODE] == "low"
+
+
+@pytest.mark.parametrize("mock_device_code", ["infrared_ac_47peys"])
+async def test_infrared_ac_set_temperature_with_hvac_mode(
+    hass: HomeAssistant,
+    mock_manager: Manager,
+    mock_config_entry: MockConfigEntry,
+    mock_device: CustomerDevice,
+) -> None:
+    """Test the mode is sent before the temperature."""
+    await initialize_entry(hass, mock_manager, mock_config_entry, mock_device)
+
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_SET_TEMPERATURE,
+        {
+            ATTR_ENTITY_ID: IR_AC_ENTITY_ID,
+            ATTR_HVAC_MODE: HVACMode.COOL,
+            ATTR_TEMPERATURE: 22,
+        },
+        blocking=True,
+    )
+    assert mock_manager.send_commands.call_args_list == _ir_commands(
+        mock_device.id, ("M", 0), ("T", 22)
+    )
+    state = hass.states.get(IR_AC_ENTITY_ID)
+    assert state.state == HVACMode.COOL
+    assert state.attributes[ATTR_TEMPERATURE] == 22
+
+
+@pytest.mark.parametrize("mock_device_code", ["infrared_ac_47peys"])
+async def test_infrared_ac_command_rejected(
+    hass: HomeAssistant,
+    mock_manager: Manager,
+    mock_config_entry: MockConfigEntry,
+    mock_device: CustomerDevice,
+) -> None:
+    """Test a combination without an infrared code is reported, not prevented."""
+    await initialize_entry(hass, mock_manager, mock_config_entry, mock_device)
+
+    mock_manager.send_commands.side_effect = ApiRequestException(
+        error_code="2050", error_message="no infrared code for this command"
+    )
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await hass.services.async_call(
+            CLIMATE_DOMAIN,
+            SERVICE_SET_HVAC_MODE,
+            {ATTR_ENTITY_ID: IR_AC_ENTITY_ID, ATTR_HVAC_MODE: HVACMode.DRY},
+            blocking=True,
+        )
+    assert exc_info.value.translation_key == "command_rejected"
+    assert hass.states.get(IR_AC_ENTITY_ID).state == HVACMode.OFF
+
+
+@pytest.mark.parametrize("mock_device_code", ["infrared_ac_47peys"])
+async def test_infrared_ac_status_updates(
+    hass: HomeAssistant,
+    mock_manager: Manager,
+    mock_config_entry: MockConfigEntry,
+    mock_device: CustomerDevice,
+    notification_helper: TuyaNotificationHelper,
+) -> None:
+    """Test reports of single fields, in any order, update the state."""
+    mock_device.status.update({"power": False, "mode": "0", "temp": 24, "wind": "0"})
+    await initialize_entry(hass, mock_manager, mock_config_entry, mock_device)
+
+    # A mode report while off is remembered but does not turn the unit on.
+    await notification_helper.async_send_device_update(mock_device, {"mode": "2"})
+    assert hass.states.get(IR_AC_ENTITY_ID).state == HVACMode.OFF
+
+    await notification_helper.async_send_device_update(mock_device, {"power": True})
+    assert hass.states.get(IR_AC_ENTITY_ID).state == HVACMode.AUTO
+
+    await notification_helper.async_send_device_update(mock_device, {"temp": 27})
+    await notification_helper.async_send_device_update(mock_device, {"wind": "2"})
+    state = hass.states.get(IR_AC_ENTITY_ID)
+    assert state.attributes[ATTR_TEMPERATURE] == 27
+    assert state.attributes[ATTR_FAN_MODE] == "medium"
+
+    await notification_helper.async_send_device_update(mock_device, {"mode": "4"})
+    assert hass.states.get(IR_AC_ENTITY_ID).state == HVACMode.DRY
+
+    await notification_helper.async_send_device_update(mock_device, {"power": False})
+    assert hass.states.get(IR_AC_ENTITY_ID).state == HVACMode.OFF
+
+
+@pytest.mark.parametrize("mock_device_code", ["infrared_ac_47peys"])
+async def test_infrared_ac_not_supported_without_mode(
+    hass: HomeAssistant,
+    mock_manager: Manager,
+    mock_config_entry: MockConfigEntry,
+    mock_device: CustomerDevice,
+) -> None:
+    """Test no entity is created without the mode command."""
+    mock_device.function.pop("M")
+    await initialize_entry(hass, mock_manager, mock_config_entry, mock_device)
+
+    assert hass.states.get(IR_AC_ENTITY_ID) is None
